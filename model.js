@@ -163,7 +163,7 @@ function evaluate(o) {
     if (o.tennis && grade !== 'Pass') { why.push('tennis: tracking only, the match-price math has been losing'); grade = 'Pass'; }
     if (o.sport === 'NHL' && grade !== 'Pass') { if (ev < PLAY_EV) { why.push('NHL needs an 8%+ edge'); grade = 'Pass'; } else grade = 'Lean'; }
     if (ev > 0.20 && grade !== 'Pass') { why.push('edge too big to trust (likely a line mismatch)'); grade = 'Pass'; }
-    const onlyEV = grade === 'Pass' && why.length === 1 && /^no edge after the payout/.test(why[0]) && !o.tennis && ev > -0.06;   // passed every check except the size of the edge
+    const onlyEV = grade === 'Pass' && why.length === 1 && /^no edge after the payout/.test(why[0]) && !o.tennis && o.line > 0.5 && ev > -0.06;   // passed every check except the size of the edge
     out.sides[sd] = { grade, onlyEV, pay: m, p, pStats: ps, pBooksSide: sd === 'Over' ? o.mkt.over : 1 - o.mkt.over, ev, evStats: evS, hits5, why };
   }
   const ranked = Object.keys(out.sides).sort((a, b) => out.sides[b].ev - out.sides[a].ev);
