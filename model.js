@@ -159,7 +159,12 @@ function evaluate(o) {
     if (o.line <= 0.5 && sd === 'Over' && m < 1.3 && grade !== 'Pass') { why.push('yes/no prop without a boost: skipped'); grade = 'Pass'; }
     if (o.inj === 'out') { why.unshift('player listed out'); grade = 'Pass'; }
     if (o.inj === 'q' && grade === 'Play') { why.push('questionable'); grade = 'Lean'; }
-    out.sides[sd] = { grade, pay: m, p, pStats: ps, pBooksSide: sd === 'Over' ? o.mkt.over : 1 - o.mkt.over, ev, evStats: evS, hits5, why };
+    // results-based guards (tracker through Nov 30: tennis 11-21, NHL 3-11, edges over 20% won 8 of 27)
+    if (o.tennis && grade !== 'Pass') { why.push('tennis: tracking only, the match-price math has been losing'); grade = 'Pass'; }
+    if (o.sport === 'NHL' && grade !== 'Pass') { if (ev < PLAY_EV) { why.push('NHL needs an 8%+ edge'); grade = 'Pass'; } else grade = 'Lean'; }
+    if (ev > 0.20 && grade !== 'Pass') { why.push('edge too big to trust (likely a line mismatch)'); grade = 'Pass'; }
+    const onlyEV = grade === 'Pass' && why.length === 1 && /^no edge after the payout/.test(why[0]) && !o.tennis && ev > -0.06;   // passed every check except the size of the edge
+    out.sides[sd] = { grade, onlyEV, pay: m, p, pStats: ps, pBooksSide: sd === 'Over' ? o.mkt.over : 1 - o.mkt.over, ev, evStats: evS, hits5, why };
   }
   const ranked = Object.keys(out.sides).sort((a, b) => out.sides[b].ev - out.sides[a].ev);
   out.side = ranked[0] || null;
@@ -303,7 +308,7 @@ function tennisDerived(T, player, st, line) {
   await pool(need, 10, async k => { const [sp, pl] = k.split('|'); GL[k] = await gameLog(sp, pl); });
   const INJ = {}; for (const sp of [...new Set(cand.map(x => x.sport))]) if (LG[sp]) INJ[sp] = await injuries(sp);
   // evaluate
-  const verdicts = {}, board = [];
+  const verdicts = {}, board = [], close = [];
   for (const x of cand) {
     const ten = x.sport === 'Tennis';
     const bk = ten ? tExact.get([norm(x.player), x.stat, x.line].join('|')) : books.get([x.sport, x.game, x.player, x.stat, x.line].join('|'));
@@ -313,7 +318,7 @@ function tennisDerived(T, player, st, line) {
     if (x.sides === 'O') pay.Over = mult; else if (x.sides === 'U') pay.Under = mult; else { pay.Over = 1; pay.Under = 1; }
     const before = new Date(Date.parse(x.start)).toISOString().slice(0, 10);
     const pr = ten ? projectTennis(TH, x.player, x.stat, Number(x.line), before) : supported(x.sport, x.stat) ? project(GL[x.sport + '|' + x.player], x.sport, x.stat, before) : { err: 'no free stats source for this market' };
-    const ev = evaluate({ line: Number(x.line), pr, mkt, pay, tennis: ten, inj: (INJ[x.sport] || {})[norm(x.player)] || '' });
+    const ev = evaluate({ sport: x.sport, line: Number(x.line), pr, mkt, pay, tennis: ten, inj: (INJ[x.sport] || {})[norm(x.player)] || '' });
     for (const sd of Object.keys(ev.sides)) {
       const s = ev.sides[sd];
       const key = [x.sport, x.player, x.stat, x.line, x.book, sd].join('|');
@@ -323,6 +328,8 @@ function tennisDerived(T, player, st, line) {
         mu: pr && pr.mu != null ? +pr.mu.toFixed(2) : null, l5: pr && pr.l5 != null ? +pr.l5.toFixed(1) : null, l10: pr && pr.l10 != null ? +pr.l10.toFixed(1) : null, l20: pr && pr.l20 != null ? +pr.l20.toFixed(1) : null,
         n: pr && pr.n, hits5: s.hits5, books: mkt ? mkt.books.join(', ') : '', flags: s.why.concat(ev.flags) });
     }
+    for (const sd of Object.keys(ev.sides)) { const s = ev.sides[sd]; if (s.onlyEV) close.push({ sport: x.sport, game: x.game, start: x.start, player: x.player, stat: x.stat, line: Number(x.line), app: x.book, side: sd, pay: s.pay,
+      ev: +(s.ev * 100).toFixed(1), p: +(s.p * 100).toFixed(1), need: +(BE / s.pay * 100).toFixed(1), pStats: s.pStats == null ? null : +(s.pStats * 100).toFixed(1), l5: pr && pr.l5 != null ? +pr.l5.toFixed(1) : null, l10: pr && pr.l10 != null ? +pr.l10.toFixed(1) : null, hits5: s.hits5, books: mkt ? mkt.books.join(', ') : '' }); }
     if (!ev.side && !Object.keys(ev.sides).length) verdicts[[x.sport, x.player, x.stat, x.line, x.book, 'any'].join('|')] = ['Pass', null, null, null, ev.flags.join(' · ')];
     // calibration data: one row per prop (books' pregame over price), graded later
     if (mkt && mkt.q !== 'derived') { const pk = [x.sport, x.player, x.stat, x.line, before].join('|'); pending[pk] = { p: +mkt.over.toFixed(4), sport: x.sport, player: x.player, stat: x.stat, line: Number(x.line), start: x.start }; }
@@ -399,6 +406,9 @@ function tennisDerived(T, player, st, line) {
   wr('tracker.json', tracker); wr('calib.json', calib); wr('calib_pending.json', pending); wr(CACHE_DIR + '/ids.json', ids);
   wr('model.json', { generated: new Date(now).toISOString(), breakEven: BE, playEV: PLAY_EV, leanEV: LEAN_EV, calib: { a: calib.a, b: calib.b, n: calib.fitN, at: calib.fitAt },
     counts: { lines: cand.length, priced: Object.keys(verdicts).length, plays: board.filter(b => b.grade === 'Play').length, leans: board.filter(b => b.grade === 'Lean').length },
-    board: board.slice(0, 60), verdicts });
+    board: board.slice(0, 60),
+    // "closest calls": passed every check but the edge is too small to play; shown when the board is thin, never tracked as picks
+    closest: (() => { const seen = new Set(); return close.sort((a, b) => b.ev - a.ev).filter(r => { const k = r.sport + '|' + r.player; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 15); })(),
+    verdicts });
   console.log('model:', cand.length, 'lines,', board.length, 'recs,', due.length, 'graded,', dueCal.length, 'calib rows; calib', calib.a.toFixed(3), calib.b.toFixed(3));
 })().catch(e => { console.log('model failed', e && e.stack || e); process.exitCode = 0; });
