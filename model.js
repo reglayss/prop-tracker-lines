@@ -108,6 +108,17 @@ function market(books) {
   return { over: s / w, q: pin ? 'sharp' : used.length >= 2 ? 'multi' : 'single', sharp: pin, books: used };
 }
 const lg = p => Math.log(p / (1 - p)), sg = z => 1 / (1 + Math.exp(-z)), cl = p => Math.min(0.98, Math.max(0.02, p));
+// books price the prop at a nearby line: keep their price and move it to the app's line along the player's own spread of results
+function shiftedMarket(list, line, pr) {
+  if (!list || !list.length) return null;
+  const lines = [...new Set(list.map(y => Number(y.line)))].filter(l => l !== line && Math.abs(l - line) <= Math.min(5, Math.max(1, 0.1 * line)));
+  if (!lines.length) return null;
+  lines.sort((a, b) => Math.abs(a - line) - Math.abs(b - line) || (list.some(y => +y.line === b && /pinnacle/i.test(y.book)) - list.some(y => +y.line === a && /pinnacle/i.test(y.book))));
+  const bl = lines[0], m = market(list.filter(y => Number(y.line) === bl)); if (!m) return null;
+  const ovr = l => { const s = sides(l, pr.mu, pr.v, pr.count); return cl(s.over / ((s.over + s.under) || 1)); };
+  const p = cl(sg(lg(cl(m.over)) + lg(ovr(line)) - lg(ovr(bl))));
+  return { over: p, q: 'shifted', sharp: m.sharp, books: m.books, from: 'books at ' + bl + ', app at ' + line, gap: line - bl };
+}
 
 // ---------------- calibration (refit from graded history) ----------------
 const calib = rd('calib.json', { rows: [], a: 0.006, b: 0.764, fitN: 2796, fitAt: '2026-11-08 backtest' });
@@ -135,6 +146,7 @@ function evaluate(o) {
   if (pr && !pr.err) { if (pr.pOver != null) sOver = pr.pOver; else { const s = sides(o.line, pr.mu, pr.v, pr.count); sOver = s.over / ((s.over + s.under) || 1); } out.flags.push(...pr.flags); }
   const pOver = pCal(o.mkt.q === 'derived' && sOver != null ? 0.5 * o.mkt.over + 0.5 * sOver : o.mkt.over);   // books price the match, not the prop: lean on the player's results too
   if (o.mkt.q === 'derived') out.flags.push('books price the match, not this prop: ' + o.mkt.from);
+  if (o.mkt.q === 'shifted') out.flags.push('line gap: ' + o.mkt.from);
   out.pBooks = o.mkt.over; out.pCal = pOver; out.pStats = sOver;
   if (sOver != null && Math.abs(sOver - o.mkt.over) >= 0.15) out.flags.push('game logs and books disagree (' + Math.round(sOver * 100) + '% vs ' + Math.round(o.mkt.over * 100) + '% over)');
   for (const sd of ['Over', 'Under']) {
@@ -149,7 +161,7 @@ function evaluate(o) {
     if (l5.length === 5 && hits5 <= 1 && grade !== 'Pass') { why.push('lost ' + (5 - hits5) + ' of the last 5'); grade = 'Pass'; }
     if (pr && pr.n < 10 && grade === 'Play') grade = 'Lean';
     if (sOver != null && Math.abs(sOver - o.mkt.over) >= 0.15 && grade === 'Play') { grade = 'Lean'; why.push('capped at Lean: stats and books far apart'); }
-    if ((o.mkt.q === 'single' || o.mkt.q === 'derived') && grade === 'Play') grade = 'Lean';
+    if ((o.mkt.q === 'single' || o.mkt.q === 'derived' || o.mkt.q === 'shifted') && grade === 'Play') grade = 'Lean';
     if (o.tennis && grade === 'Play') { grade = 'Lean'; why.push('tennis: Lean until the tracker proves it'); }
     if (p < 0.35 && grade !== 'Pass') {   // long shots need the sharpest price and never rate above Lean
       if (!o.mkt.sharp) { why.push('long shot without a Pinnacle price'); grade = 'Pass'; }
@@ -292,6 +304,9 @@ function tennisDerived(T, player, st, line) {
   // sportsbook prices by exact line
   const books = new Map();
   for (const x of L) if (SB.test(x.book) && x.type === 'Standard') { const k = [x.sport, x.game, x.player, x.stat, x.line].join('|'); (books.get(k) || books.set(k, []).get(k)).push(x); }
+  // the same prop at any line: the app often posts a line the books moved off (that gap is where most value is)
+  const booksAny = new Map();
+  for (const x of L) if (SB.test(x.book) && x.type === 'Standard' && !placeholder(x)) { const k = [x.sport, x.game, x.player, x.stat].join('|'); (booksAny.get(k) || booksAny.set(k, []).get(k)).push(x); }
   const cand = L.filter(x => isApp(x.book) && (x.type === 'Standard' || /^Payout x/.test(x.type)) && (LG[x.sport] || x.sport === 'Tennis') && Date.parse(x.start) > now && Date.parse(x.start) < now + 36 * 3600000);
   // tennis: books are matched by player (match titles differ between feeds); match prices feed the derived chances
   const tExact = new Map(), T = {};
@@ -303,7 +318,7 @@ function tennisDerived(T, player, st, line) {
   }
   const TH = cand.some(x => x.sport === 'Tennis') ? await tennisHistory(false) : {};
   // game logs for everyone who has a priced line
-  const need = [...new Set(cand.filter(x => books.has([x.sport, x.game, x.player, x.stat, x.line].join('|')) && supported(x.sport, x.stat)).map(x => x.sport + '|' + x.player))];
+  const need = [...new Set(cand.filter(x => (books.has([x.sport, x.game, x.player, x.stat, x.line].join('|')) || booksAny.has([x.sport, x.game, x.player, x.stat].join('|'))) && supported(x.sport, x.stat)).map(x => x.sport + '|' + x.player))];
   const GL = {};
   await pool(need, 10, async k => { const [sp, pl] = k.split('|'); GL[k] = await gameLog(sp, pl); });
   const INJ = {}; for (const sp of [...new Set(cand.map(x => x.sport))]) if (LG[sp]) INJ[sp] = await injuries(sp);
@@ -312,12 +327,13 @@ function tennisDerived(T, player, st, line) {
   for (const x of cand) {
     const ten = x.sport === 'Tennis';
     const bk = ten ? tExact.get([norm(x.player), x.stat, x.line].join('|')) : books.get([x.sport, x.game, x.player, x.stat, x.line].join('|'));
-    const mkt = (bk ? market(bk) : null) || (ten ? tennisDerived(T, x.player, x.stat, Number(x.line)) : null);
+    let mkt = (bk ? market(bk) : null) || (ten ? tennisDerived(T, x.player, x.stat, Number(x.line)) : null);
     const mult = /^Payout x/.test(x.type) ? Number(x.type.split('x')[1]) : 1;
     const pay = { Over: null, Under: null };
     if (x.sides === 'O') pay.Over = mult; else if (x.sides === 'U') pay.Under = mult; else { pay.Over = 1; pay.Under = 1; }
     const before = new Date(Date.parse(x.start)).toISOString().slice(0, 10);
     const pr = ten ? projectTennis(TH, x.player, x.stat, Number(x.line), before) : supported(x.sport, x.stat) ? project(GL[x.sport + '|' + x.player], x.sport, x.stat, before) : { err: 'no free stats source for this market' };
+    if (!mkt && !ten && pr && !pr.err) mkt = shiftedMarket(booksAny.get([x.sport, x.game, x.player, x.stat].join('|')), Number(x.line), pr);
     const ev = evaluate({ sport: x.sport, line: Number(x.line), pr, mkt, pay, tennis: ten, inj: (INJ[x.sport] || {})[norm(x.player)] || '' });
     for (const sd of Object.keys(ev.sides)) {
       const s = ev.sides[sd];
@@ -332,7 +348,7 @@ function tennisDerived(T, player, st, line) {
       ev: +(s.ev * 100).toFixed(1), p: +(s.p * 100).toFixed(1), need: +(BE / s.pay * 100).toFixed(1), pStats: s.pStats == null ? null : +(s.pStats * 100).toFixed(1), l5: pr && pr.l5 != null ? +pr.l5.toFixed(1) : null, l10: pr && pr.l10 != null ? +pr.l10.toFixed(1) : null, hits5: s.hits5, books: mkt ? mkt.books.join(', ') : '' }); }
     if (!ev.side && !Object.keys(ev.sides).length) verdicts[[x.sport, x.player, x.stat, x.line, x.book, 'any'].join('|')] = ['Pass', null, null, null, ev.flags.join(' · ')];
     // calibration data: one row per prop (books' pregame over price), graded later
-    if (mkt && mkt.q !== 'derived') { const pk = [x.sport, x.player, x.stat, x.line, before].join('|'); pending[pk] = { p: +mkt.over.toFixed(4), sport: x.sport, player: x.player, stat: x.stat, line: Number(x.line), start: x.start }; }
+    if (mkt && mkt.q !== 'derived' && mkt.q !== 'shifted') { const pk = [x.sport, x.player, x.stat, x.line, before].join('|'); pending[pk] = { p: +mkt.over.toFixed(4), sport: x.sport, player: x.player, stat: x.stat, line: Number(x.line), start: x.start }; }
   }
   board.sort((a, b) => (b.grade === 'Play') - (a.grade === 'Play') || b.ev - a.ev);
   { const perGame = {}, perPlayer = {}, kept = [];
