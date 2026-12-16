@@ -6,7 +6,7 @@
 // Writes model.json (for the site), tracker.json (model performance), calib.json (calibration data).
 const fs = require('fs');
 const BE = 0.5503;                  // per-leg break-even of a 3-pick 6x entry
-const PLAY_EV = 0.08, LEAN_EV = 0.05;   // tiny edges are noise; only clear ones get through
+const PLAY_EV = 0.08, LEAN_EV = 0.05, HOLD_EV = 0.025;   // HOLD_EV: a pick already posted stays up until its edge falls under 2.5% (stops picks flickering on and off)   // tiny edges are noise; only clear ones get through
 const MAX_PICKS = 20, MAX_PER_GAME = 2;
 const CACHE_DIR = '.cache';
 const now = Date.now();
@@ -154,8 +154,9 @@ function evaluate(o) {
     const p = sd === 'Over' ? pOver : 1 - pOver, ps = sOver == null ? null : sd === 'Over' ? sOver : 1 - sOver;
     const l5 = pr && pr.games ? pr.games.slice(0, 5) : [], hits5 = l5.filter(g => sd === 'Over' ? g.v > o.line : g.v < o.line).length;
     const ev = p * m / BE - 1, evS = ps == null ? null : ps * m / BE - 1, why = [];
-    let grade = ev >= PLAY_EV ? 'Play' : ev >= LEAN_EV ? 'Lean' : 'Pass';
-    if (ev < LEAN_EV) why.push('no edge after the payout (' + (ev >= 0 ? '+' : '') + (ev * 100).toFixed(1) + '%)');
+    const leanAt = o.held && o.held.has(sd) ? HOLD_EV : LEAN_EV;
+    let grade = ev >= PLAY_EV ? 'Play' : ev >= leanAt ? 'Lean' : 'Pass';
+    if (ev < leanAt) why.push('no edge after the payout (' + (ev >= 0 ? '+' : '') + (ev * 100).toFixed(1) + '%)');
     if (evS == null) { if (grade !== 'Pass') why.push('no game-log check possible'); grade = 'Pass'; }
     else if (evS < 0 && grade !== 'Pass') { why.push('game logs do not support it (' + Math.round(ps * 100) + '%)'); grade = 'Pass'; }
     if (l5.length === 5 && hits5 <= 1 && grade !== 'Pass') { why.push('lost ' + (5 - hits5) + ' of the last 5'); grade = 'Pass'; }
@@ -173,7 +174,8 @@ function evaluate(o) {
     if (o.inj === 'q' && grade === 'Play') { why.push('questionable'); grade = 'Lean'; }
     // results-based guards (tracker through Nov 30: tennis 11-21, NHL 3-11, edges over 20% won 8 of 27)
     if (o.tennis && grade !== 'Pass') { why.push('tennis: tracking only, the match-price math has been losing'); grade = 'Pass'; }
-    if (o.sport === 'NHL' && grade !== 'Pass') { if (ev < PLAY_EV) { why.push('NHL needs an 8%+ edge'); grade = 'Pass'; } else grade = 'Lean'; }
+    if (o.sport === 'NHL' && o.line <= 1.5 && grade !== 'Pass') { why.push('NHL small props (0.5 and 1.5 lines) have been losing'); grade = 'Pass'; }
+    if (o.sport === 'NHL' && grade !== 'Pass') { if (ev < (o.held && o.held.has(sd) ? 0.06 : PLAY_EV)) { why.push('NHL needs an 8%+ edge'); grade = 'Pass'; } else grade = 'Lean'; }
     if (ev > 0.20 && grade !== 'Pass') { why.push('edge too big to trust (likely a line mismatch)'); grade = 'Pass'; }
     const onlyEV = grade === 'Pass' && why.length === 1 && /^no edge after the payout/.test(why[0]) && !o.tennis && o.line > 0.5 && ev > -0.06;   // passed every check except the size of the edge
     out.sides[sd] = { grade, onlyEV, pay: m, p, pStats: ps, pBooksSide: sd === 'Over' ? o.mkt.over : 1 - o.mkt.over, ev, evStats: evS, hits5, why };
@@ -323,6 +325,7 @@ function tennisDerived(T, player, st, line) {
   await pool(need, 10, async k => { const [sp, pl] = k.split('|'); GL[k] = await gameLog(sp, pl); });
   const INJ = {}; for (const sp of [...new Set(cand.map(x => x.sport))]) if (LG[sp]) INJ[sp] = await injuries(sp);
   // evaluate
+  const OPEN = new Set(Object.values(tracker.picks).filter(t => t.status === 'open' && Date.parse(t.start) > now).map(t => [t.sport, t.player, t.stat, t.line, t.app, t.side].join('|')));   // picks already posted
   const verdicts = {}, board = [], close = [];
   for (const x of cand) {
     const ten = x.sport === 'Tennis';
@@ -334,7 +337,8 @@ function tennisDerived(T, player, st, line) {
     const before = new Date(Date.parse(x.start)).toISOString().slice(0, 10);
     const pr = ten ? projectTennis(TH, x.player, x.stat, Number(x.line), before) : supported(x.sport, x.stat) ? project(GL[x.sport + '|' + x.player], x.sport, x.stat, before) : { err: 'no free stats source for this market' };
     if (!mkt && !ten && pr && !pr.err) mkt = shiftedMarket(booksAny.get([x.sport, x.game, x.player, x.stat].join('|')), Number(x.line), pr);
-    const ev = evaluate({ sport: x.sport, line: Number(x.line), pr, mkt, pay, tennis: ten, inj: (INJ[x.sport] || {})[norm(x.player)] || '' });
+    const held = new Set(['Over', 'Under'].filter(sd => OPEN.has([x.sport, x.player, x.stat, x.line, x.book, sd].join('|'))));
+    const ev = evaluate({ held, sport: x.sport, line: Number(x.line), pr, mkt, pay, tennis: ten, inj: (INJ[x.sport] || {})[norm(x.player)] || '' });
     for (const sd of Object.keys(ev.sides)) {
       const s = ev.sides[sd];
       const key = [x.sport, x.player, x.stat, x.line, x.book, sd].join('|');
